@@ -107,6 +107,9 @@ def extract_generated_image(parts):
     return None
 
 app = Flask(__name__)
+
+import flowmediq_billing as suite_billing
+suite_billing.install(app)
 app.secret_key = os.environ.get('SECRET_KEY') or os.urandom(32)
 app.config['SESSION_COOKIE_NAME'] = 'flowmediq_hair_studio_360_session'
 app.config['SESSION_COOKIE_HTTPONLY'] = True
@@ -277,7 +280,7 @@ def fetch_pricing_config():
         return _pricing_config
     try:
         resp = requests.get(
-            f"{ADMIN_URL}/api/apps/{APP_SLUG}/pricing",
+            f"{ADMIN_URL}/api/credits/pricing-config",
             headers={'X-App-Key': APP_KEY},
             timeout=10,
         )
@@ -566,11 +569,13 @@ def refresh_user_session():
         print(f"Error refreshing session: {e}")
     return None
 
-def estimate_credits(raw_cost_usd):
-    """Estimate credits from raw cost using current pricing config."""
-    markup = _pricing_config.get('markup_multiplier', 50)
-    rate = _pricing_config.get('credit_exchange_rate_usd', 0.10)
-    return round((raw_cost_usd * markup) / rate)
+def estimate_credits(raw_cost_usd, action='hair_generation'):
+    import math
+    if raw_cost_usd <= 0:
+        return 0
+    fallback = max(1, math.ceil(raw_cost_usd * _pricing_config.get('markup_multiplier', 50) /
+                                (_pricing_config.get('credit_exchange_rate_usd') or .1)))
+    return suite_billing.estimate(action, fallback, raw_cost_usd)
 
 
 def check_usage_limit(estimated_credits=0):
@@ -639,6 +644,8 @@ def deduct_credits(amount=None, action='generation', token=None, raw_cost_usd=No
             # Nothing to deduct
             return True, {'success': True, 'credits_deducted': 0}
 
+        import uuid
+        body['idempotency_key'] = uuid.uuid4().hex
         resp = requests.post(
             f"{ADMIN_URL}/api/credits/deduct",
             headers=_admin_headers(tok),
@@ -1336,7 +1343,8 @@ def generate_hair():
         # Deduct credits AFTER successful, validated generation
         billing_ok = increment_usage(model_used)
         if not billing_ok:
-            logger.warning("[Generate] Billing deduction failed but image was generated")
+            logger.warning("[Generate] Suite debit was not confirmed")
+            return jsonify(error="Suite billing was not confirmed. Check your balance and relaunch from the Suite."), 503
         
         # Refresh session credits after deduction
         refresh_user_session()
@@ -2026,7 +2034,7 @@ def analyze_image_for_turntable(image_path):
 def increment_usage_for_turntable(user_token, model_used=GEMINI_IMAGE_MODEL):
     """Deduct a turntable-view cost for the model that generated the image."""
     if not user_token:
-        return False
+        return 0
     success, data = deduct_credits(
         action='turntable_view',
         token=user_token,
@@ -2037,7 +2045,7 @@ def increment_usage_for_turntable(user_token, model_used=GEMINI_IMAGE_MODEL):
         logger.info(f"[Billing] turntable_view deduction OK: {data.get('credits_deducted', '?')} credits")
     else:
         logger.warning(f"[Billing] turntable_view deduction FAILED: {data}")
-    return success
+    return int(data.get('credits_deducted', 0)) if success else 0
 
 
 def _call_gemini_with_retry(prompt, image, max_retries=3, response_modalities=None):
@@ -2174,8 +2182,8 @@ def generate_turntable_images_thread(session_id, after_image_path, turntable_fol
         turntable_sessions[session_id]['images'] = list(generated_images)  # Update images progressively
         
         # Deduct 1 credit for front view generation
-        increment_usage_for_turntable(user_token, front_model_used or GEMINI_IMAGE_MODEL)
-        turntable_sessions[session_id]['credits_used'] = 1
+        view_debit = increment_usage_for_turntable(user_token, front_model_used or GEMINI_IMAGE_MODEL)
+        turntable_sessions[session_id]['credits_used'] = view_debit
         
         # Step 3: Load the front view as the PRIMARY reference for all other angles
         ref_image = Image.open(img_path)
@@ -2220,8 +2228,8 @@ def generate_turntable_images_thread(session_id, after_image_path, turntable_fol
                 turntable_sessions[session_id]['images'] = list(generated_images)  # Update progressively
                 
                 # Deduct 1 credit for this image generation
-                increment_usage_for_turntable(user_token, model_used or GEMINI_IMAGE_MODEL)
-                turntable_sessions[session_id]['credits_used'] = turntable_sessions[session_id].get('credits_used', 0) + 1
+                view_debit = increment_usage_for_turntable(user_token, model_used or GEMINI_IMAGE_MODEL)
+                turntable_sessions[session_id]['credits_used'] = turntable_sessions[session_id].get('credits_used', 0) + view_debit
                 
                 # Delay to avoid rate limiting (longer between requests)
                 time_module.sleep(5)
@@ -2275,13 +2283,14 @@ def generate_turntable():
     if not after_image_url:
         return jsonify({'error': 'No after image provided'}), 400
     
-    # Check if user has enough credits (8 required for turntable)
-    can_generate, usage_msg, usage_data, remaining = check_usage_for_turntable(required_credits=8)
+    # Check if user has enough credits (one price per generated view)
+    per_view = suite_billing.estimate('turntable_view', 1, ESTIMATED_RAW_COSTS_USD['turntable_view'])
+    can_generate, usage_msg, usage_data, remaining = check_usage_for_turntable(required_credits=8 * per_view)
     if not can_generate:
         return jsonify({
             'error': f'Insufficient credits for 360° turntable. {usage_msg}',
             'limitReached': True,
-            'creditsNeeded': 8,
+            'creditsNeeded': 8 * per_view,
             'creditsAvailable': remaining
         }), 403
     
@@ -3006,9 +3015,13 @@ IMPORTANT: Return ONLY valid JSON, no markdown, no explanation."""
             if vc_ok:
                 logger.info(f"[Billing] voice_command deduction OK: {vc_data.get('credits_deducted', '?')} credits")
             else:
-                logger.warning(f"[Billing] voice_command deduction FAILED: {vc_data}")
-        except Exception as billing_err:
-            logger.warning(f"[Billing] voice_command billing error: {billing_err}")
+                logger.warning("Suite voice debit was not confirmed")
+                if vc_data.get("reason") == "pool_empty":
+                    return jsonify(error="Insufficient Suite credits."), 402
+                return jsonify(error="Suite billing unavailable. Please relaunch from the Suite."), 503
+        except Exception:
+            logger.warning("Suite voice billing is unavailable")
+            return jsonify(error="Cannot confirm the Suite charge. Check your balance before retrying."), 503
 
         return jsonify({
             'success': True,
@@ -3120,9 +3133,13 @@ def text_to_speech():
             if tts_ok:
                 logger.info(f"[Billing] voice_tts deduction OK: {tts_data.get('credits_deducted', '?')} credits")
             else:
-                logger.warning(f"[Billing] voice_tts deduction FAILED: {tts_data}")
-        except Exception as billing_err:
-            logger.warning(f"[Billing] voice_tts billing error: {billing_err}")
+                logger.warning("Suite voice debit was not confirmed")
+                if tts_data.get("reason") == "pool_empty":
+                    return jsonify(error="Insufficient Suite credits."), 402
+                return jsonify(error="Suite billing unavailable. Please relaunch from the Suite."), 503
+        except Exception:
+            logger.warning("Suite voice billing is unavailable")
+            return jsonify(error="Cannot confirm the Suite charge. Check your balance before retrying."), 503
         
         def generate_audio_stream():
             """Generator that yields PCM audio chunks from OpenAI TTS."""
