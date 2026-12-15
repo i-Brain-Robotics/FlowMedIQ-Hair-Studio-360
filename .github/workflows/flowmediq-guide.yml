@@ -1,0 +1,16 @@
+name: FlowMedIQ feature inventory
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Index this revision without any production credentials
+        run: |
+          python3 fm_guide/check.py
+          node --check fm_guide/guide.js
