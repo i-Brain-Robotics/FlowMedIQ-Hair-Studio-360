@@ -83,8 +83,6 @@ def report_actions(slug):
 
 def install(app):
     """Publish after worker start, including empty catalogs. Retry on later traffic."""
-    from fm_guide import install as install_guide
-    install_guide(app, APP_SLUG, CATALOG, admin=ADMIN)
     lock = threading.Lock()
     due = {slug: 0 for slug in CATALOG}
     def sync(slugs):
