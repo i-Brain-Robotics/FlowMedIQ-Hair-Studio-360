@@ -543,7 +543,7 @@ def refresh_user_session():
         # Verify token is still valid
         resp = requests.post(
             f"{ADMIN_URL}/api/verify-token",
-            json={'token': token},
+            json={'flowmediq_app': 'hair-studio-360', 'token': token},
             headers={'Content-Type': 'application/json'},
             timeout=10
         )
@@ -1006,7 +1006,7 @@ def login():
             # Authenticate against Multi-App-Admin API
             response = requests.post(
                 f"{ADMIN_URL}/api/login",
-                json={'username': username, 'password': password},
+                json={'flowmediq_app': 'hair-studio-360', 'username': username, 'password': password},
                 timeout=10
             )
             
@@ -1068,7 +1068,7 @@ def sso_login():
     try:
         resp = requests.post(
             f"{ADMIN_URL}/api/verify-token",
-            json={'token': token},
+            json={'flowmediq_app': 'hair-studio-360', 'token': token},
             timeout=10
         )
         if resp.status_code == 200:
